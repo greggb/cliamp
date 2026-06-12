@@ -54,6 +54,7 @@ type Player struct {
 
 	gaplessAdvance atomic.Bool  // set when gapless transition fires
 	seekGen        atomic.Int64 // generation counter for yt-dlp seeks; incremented to cancel stale seeks
+	lastKick       atomic.Int64 // unixnano of the last output-device kick; debounces rapid device changes
 
 	streamTitle      atomic.Value               // stores string, set by ICY reader callback
 	customFactories  map[string]StreamerFactory // URI scheme prefix -> factory (e.g. "spotify:" -> fn)
@@ -107,7 +108,52 @@ func New(q Quality) (*Player, error) {
 		}
 		p.gaplessAdvance.Store(true)
 	}
+	// Watch for default-output-device changes (e.g. AirPods disconnecting) and
+	// restart the audio output on the new device. No-op off macOS.
+	p.startDeviceWatch()
 	return p, nil
+}
+
+// kickOutputDevice restarts the audio output so it rebinds to the current
+// system default device. It is called when the default output changes — most
+// importantly when the active device (AirPods/Bluetooth) disconnects, which
+// otherwise leaves oto's CoreAudio AudioQueue stalled on the dead device with
+// no error surfaced.
+//
+// oto's Suspend/Resume are flag-driven (they signal the audio loop's condition
+// variable directly rather than waiting on drained buffers), so the cycle wakes
+// a stalled loop and issues AudioQueuePause then AudioQueueStart; the restart
+// binds the queue to the new default device.
+//
+// Only kicks while actively playing (not suspended): when stopped or paused the
+// speaker is already suspended and will rebind to the right device on the next
+// resume. Rapid bursts of device-change events are debounced.
+func (p *Player) kickOutputDevice() {
+	if !p.playing.Load() || p.paused.Load() {
+		return
+	}
+
+	now := time.Now().UnixNano()
+	last := p.lastKick.Load()
+	if now-last < int64(300*time.Millisecond) {
+		return
+	}
+	if !p.lastKick.CompareAndSwap(last, now) {
+		return // another kick won the race
+	}
+
+	p.suspendMu.Lock()
+	defer p.suspendMu.Unlock()
+	if p.suspended {
+		return // not actively driving the device; nothing to kick
+	}
+	if err := speaker.Suspend(); err != nil {
+		return
+	}
+	// Give the audio loop a moment to process the pause before restarting, so
+	// Resume issues a clean AudioQueueStart on the new default device.
+	time.Sleep(50 * time.Millisecond)
+	_ = speaker.Resume()
 }
 
 // Play opens and starts playing an audio file. On the first call it builds
@@ -886,6 +932,7 @@ func (p *Player) resumeSpeaker() {
 
 // Close fully stops the speaker and cleans up all resources.
 func (p *Player) Close() {
+	p.stopDeviceWatch()
 	p.Stop()
 	speaker.Clear()
 }
